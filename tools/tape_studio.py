@@ -87,6 +87,14 @@ ROI_MARGIN = 3.2
 BLADE_MEDIAN_LUMA = 150.0
 BLADE_WHITE_SHARE = 0.5
 
+# A live reading only counts once consecutive frames agree. Until then the
+# frame is a draft and is thrown away — that is the storage rule as much as the
+# reading rule: the platform gets one image per locked run, not the camera's
+# frame rate. Tolerance is the harness's rule: max(10 mm, 2%).
+LOCK_FRAMES = 3
+LOCK_TOL_MM = 10.0
+LOCK_TOL_SHARE = 0.02
+
 
 def box_crop(image, roi, edge=ROI_EDGE):
     """The region the capture framed, at native pixels.
@@ -217,6 +225,7 @@ class Studio:
         if self.watching:
             os.makedirs(self.watching, exist_ok=True)
         self.seen: set[str] = set()
+        self.live_vals: list[float] = []
         self.key_configured = bool(self.config()[2])
 
         threading.Thread(target=self._worker, daemon=True).start()
@@ -260,7 +269,9 @@ class Studio:
                     if self.jobs[old]['status'] == 'queued':
                         self.jobs[old]['status'] = 'dropped'
                         self.jobs[old]['error'] = 'superseded by a newer frame'
+                        self.jobs[old]['frame_url'] = None
                         self.pending.remove(old)
+                        self._remove(os.path.join(self.frames, self.jobs[old]['photo']))
             self.pending.append(job_id)
         return job
 
@@ -325,6 +336,7 @@ class Studio:
             mode = 'accurate'
         roi = None
         roi_ms = 0
+        staged = None
         try:
             provider, url, key, configured = self.config()
             model = (
@@ -388,6 +400,7 @@ class Studio:
             }
             plate_dir = os.path.join(self.work, job_id)
             os.makedirs(plate_dir, exist_ok=True)
+            staged = os.path.join(self.work, job_id + '_record.jpg')
             try:
                 tape.deliver(
                     [row], self.frames, plate_dir, model, self.args.prompt, self.args.corner
@@ -395,8 +408,7 @@ class Studio:
                 produced = [n for n in os.listdir(plate_dir) if n.endswith('_record.jpg')]
                 if not produced:
                     raise RuntimeError('the plate was not written')
-                name = job_id + '_record.jpg'
-                shutil.move(os.path.join(plate_dir, produced[0]), os.path.join(self.images, name))
+                shutil.move(os.path.join(plate_dir, produced[0]), staged)
                 with open(os.path.join(plate_dir, 'records.json'), encoding='utf-8') as handle:
                     record = json.load(handle)[0]
             finally:
@@ -413,31 +425,126 @@ class Studio:
                     'roi_ms': roi_ms,
                 }
             )
-            with open(self.records, 'a', encoding='utf-8') as handle:
-                handle.write(json.dumps(record, ensure_ascii=False) + '\n')
-
-            job.update(
-                {
-                    'status': 'ready',
-                    'reading_mm': record.get('measurement_mm'),
-                    'verdict': record.get('verdict'),
-                    'confidence': record.get('confidence'),
-                    'note': record.get('note'),
-                    'image_url': '/media/images/' + name,
-                    'frame_url': '/media/frames/' + job['photo'],
-                    'ms': int((time.monotonic() - started) * 1000),
-                    'mode': mode,
-                    'model': model,
-                    'roi': roi,
-                    'roi_ms': roi_ms,
-                }
-            )
+            name = job_id + '_record.jpg'
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            if job['source'] in LIVE_SOURCES:
+                self._live_step(
+                    job, record, staged, name, elapsed_ms, mode, model, roi, roi_ms
+                )
+            else:
+                self._store(
+                    job, record, staged, name, 'ready', elapsed_ms, mode, model, roi, roi_ms
+                )
+            staged = None
         except tape.ProviderError as exc:
             job.update({'status': 'error', 'error': f'model HTTP {exc.status}: {exc}'[:300]})
         except Exception as exc:  # noqa: BLE001 — a failed read is a result, not a crash
             job.update({'status': 'error', 'error': str(exc)[:300]})
         finally:
             job['elapsed_ms'] = int((time.monotonic() - started) * 1000)
+            if staged and os.path.exists(staged):
+                self._remove(staged)
+
+    @staticmethod
+    def _remove(*paths):
+        """Delete what a draft or a dropped frame left on disk."""
+        for path in paths:
+            if not path:
+                continue
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _store(self, job, record, staged, name, status, elapsed_ms, mode, model, roi, roi_ms):
+        """Keep this read: its plate in images/, one line in records.jsonl."""
+        shutil.move(staged, os.path.join(self.images, name))
+        with open(self.records, 'a', encoding='utf-8') as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + '\n')
+        job.update(
+            {
+                'status': status,
+                'reading_mm': record.get('measurement_mm'),
+                'verdict': record.get('verdict'),
+                'confidence': record.get('confidence'),
+                'note': record.get('note'),
+                'image_url': '/media/images/' + name,
+                'frame_url': '/media/frames/' + job['photo'],
+                'ms': elapsed_ms,
+                'mode': mode,
+                'model': model,
+                'roi': roi,
+                'roi_ms': roi_ms,
+                'agreed_mm': record.get('agreed_mm'),
+            }
+        )
+
+    def _live_step(self, job, record, staged, name, elapsed_ms, mode, model, roi, roi_ms):
+        """A live frame is a draft until its run agrees; drafts cost no disk.
+
+        The frame and its plate are deleted unless three consecutive live
+        readings sit within max(10 mm, 2%) of each other. Nothing reaches
+        records.jsonl on a draft, so the platform receives one image per locked
+        run rather than every frame the camera sent. A refusal breaks the run:
+        the next frame starts a new count.
+
+        The last word is kept on the job either way, so the viewfinder can show
+        a draft number and its progress without a stored image.
+        """
+        frame = os.path.join(self.frames, job['photo'])
+        reading = record.get('measurement_mm')
+        if reading is None:
+            self.live_vals.clear()
+            self._remove(staged, frame)
+            job.update(
+                {
+                    'status': 'draft',
+                    'reading_mm': None,
+                    'verdict': record.get('verdict'),
+                    'confidence': None,
+                    'note': record.get('note'),
+                    'image_url': None,
+                    'frame_url': None,
+                    'ms': elapsed_ms,
+                    'mode': mode,
+                    'model': model,
+                    'roi': roi,
+                    'roi_ms': roi_ms,
+                    'live_agree': 0,
+                    'live_spread_mm': None,
+                }
+            )
+            return
+        self.live_vals.append(float(reading))
+        del self.live_vals[:-LOCK_FRAMES]
+        spread = max(self.live_vals) - min(self.live_vals)
+        tolerance = max(LOCK_TOL_MM, LOCK_TOL_SHARE * abs(float(reading)))
+        if len(self.live_vals) >= LOCK_FRAMES and spread <= tolerance:
+            record['locked'] = True
+            record['agreed_mm'] = [round(value, 1) for value in self.live_vals]
+            record['spread_mm'] = round(spread, 1)
+            self.live_vals.clear()
+            self._store(job, record, staged, name, 'locked', elapsed_ms, mode, model, roi, roi_ms)
+            return
+        self._remove(staged, frame)
+        job.update(
+            {
+                'status': 'draft',
+                'reading_mm': reading,
+                'verdict': record.get('verdict'),
+                'confidence': record.get('confidence'),
+                'note': record.get('note'),
+                'image_url': None,
+                'frame_url': None,
+                'ms': elapsed_ms,
+                'mode': mode,
+                'model': model,
+                'roi': roi,
+                'roi_ms': roi_ms,
+                'live_agree': len(self.live_vals),
+                'live_spread_mm': round(spread, 1),
+            }
+        )
 
     @staticmethod
     def _with_device_caption(parsed, meta):
@@ -714,6 +821,7 @@ PAGE = r"""<!doctype html>
         <button class="primary" id="b-grab" disabled>Grab &amp; read</button>
         <button id="b-live" disabled>Live: off</button>
       </div>
+      <p class="muted" id="live-status"></p>
       <p class="muted" id="cam-note">Webcam needs <code>localhost</code> or https.</p>
       <p class="muted">Live sends one frame every 2 s and never stacks them: a newer frame replaces
         one still waiting, and the queue keeps a single read in flight.</p>
@@ -908,8 +1016,25 @@ function paint(state){
   $('#c-queue').className = 'chip ' + (busy || state.pending ? 'on' : '');
 
   const jobs = state.jobs || [];
-  const newest = jobs.find(j => j.status === 'ready' || j.status === 'error');
+  const newest = jobs.find(j => j.status === 'ready' || j.status === 'locked' || j.status === 'error' || j.status === 'draft');
   const reading = jobs.find(j => j.status === 'reading');
+  const lastLive = jobs.find(j => j.source === 'live' && j.status !== 'dropped' && j.status !== 'queued' && j.status !== 'reading');
+  const liveLine = $('#live-status');
+  if (liveLine) {
+    if (lastLive && lastLive.status === 'locked') {
+      liveLine.innerHTML = '<b style="color:var(--ok)">Locked ' + Math.round(lastLive.reading_mm) +
+        ' mm</b> · three frames agreed — this one is stored';
+    } else if (lastLive && lastLive.status === 'draft') {
+      liveLine.innerHTML = lastLive.reading_mm == null
+        ? '<b style="color:var(--warn)">draft</b> · nothing to read, run reset'
+        : '<b style="color:var(--warn)">draft ' + Math.round(lastLive.reading_mm) + ' mm</b> · ' +
+          (lastLive.live_agree || 0) + '/3 frames agree — not stored';
+    } else if (lastLive) {
+      liveLine.innerHTML = '<b style="color:var(--bad)">error</b> · ' + esc(lastLive.error || '');
+    } else {
+      liveLine.textContent = '';
+    }
+  }
   if (reading && (!newest || reading.created > newest.created)) {
     $('#latest').className = 'empty';
     $('#latest').textContent = 'Reading frame from ' + reading.source + ' … ' +
@@ -920,7 +1045,7 @@ function paint(state){
   }
 
   const box = $('#history');
-  const ready = jobs.filter(j => j.status === 'ready');
+  const ready = jobs.filter(j => j.status === 'ready' || j.status === 'locked');
   if (!ready.length) { box.innerHTML = '<p class="muted">Nothing read yet.</p>'; }
   else {
     box.innerHTML = ready.slice(0, 24).map(j =>
@@ -939,6 +1064,17 @@ function paint(state){
 function renderLatest(job, jobs){
   if (!job) return;
   const el = $('#latest');
+  if (job.status === 'draft') {
+    el.className = '';
+    el.innerHTML =
+      '<div class="reading"><b>' + (job.reading_mm == null ? 'not read' : Math.round(job.reading_mm) + ' mm') +
+        '</b><span class="verdict v-NO_READ">draft ' + (job.live_agree || 0) + '/3</span></div>' +
+      '<p class="muted">' + esc(job.source) + ' · ' + esc(job.mode || '') +
+        (job.ms ? ' · ' + (job.ms / 1000).toFixed(1) + ' s' : '') + '</p>' +
+      (job.note ? '<p class="note">' + esc(job.note) + '</p>' : '') +
+      '<p class="muted">Draft: the frame was deleted. A live frame is kept only when three consecutive reads agree.</p>';
+    return;
+  }
   if (job.status === 'error') {
     el.className = '';
     el.innerHTML = '<div class="reading"><b>—</b><span class="verdict v-error">' +
@@ -954,6 +1090,9 @@ function renderLatest(job, jobs){
       '<b>' + (mm == null ? 'not read' : Math.round(mm) + ' mm') + '</b>' +
       (mm == null ? '' : '<span>' + (mm / 10).toFixed(1) + ' cm</span>') +
       '<span class="verdict v-' + job.verdict + '">' + job.verdict + '</span>' +
+      (job.status === 'locked'
+        ? '<span class="verdict v-OK">LOCKED 3/3</span>'
+        : '') +
     '</div>' +
     '<p class="muted">' + esc(job.source) + ' · ' + esc(job.mode || '') +
       (job.ms ? ' · ' + (job.ms / 1000).toFixed(1) + ' s' : '') +
