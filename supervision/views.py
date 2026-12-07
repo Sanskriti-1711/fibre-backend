@@ -13,11 +13,11 @@ from projects.photo_gallery import attach_photos
 from supervision import (
     ai_measure,
     evidence_stamp,
-    tape_cloud,
     tape_framing,
+    tape_lock,
     tape_measure,
+    tape_qwen,
     tape_reader,
-    tape_vision,
 )
 from supervision.design_change import (
     REQUEST_PENDING,
@@ -52,13 +52,15 @@ CLIP_FIELDS = (
 )
 
 
-def _clip_reading(photo) -> dict:
-    """The clip's reference-face reading on this photo, refusals included.
+def _clip_reading(photo, hint: str = '') -> dict:
+    """The tape reading on this photo, from the engine in use.
 
-    A separate stage from the span read, and deliberately unable to break it:
-    the clip pipeline is new against the field set, and one photo it trips on
-    must not turn a working endpoint into a 500. The verdict, the reason and
-    the stage that stopped it all travel in the response either way.
+    Qwen (``tape_qwen``) reads the whole frame and answers the number at the
+    measurement point; the local reader measures the blade and its clip. Both
+    return the same verdict shape, so everything downstream is one path. A
+    photo either engine trips on must not turn a working endpoint into a 500:
+    the verdict, the reason and the stage that stopped it all travel in the
+    response.
     """
     try:
         photo.image.open('rb')
@@ -69,12 +71,23 @@ def _clip_reading(photo) -> dict:
     if not data:
         return {'usable': False, 'reason': 'the photo could not be opened', 'stage': 'photo'}
     try:
+        if tape_qwen.engine() == 'qwen':
+            # The app's viewfinder does not trust one frame: it locks on three
+            # readings that agree within 15 mm. A stored photo is one frame, so
+            # the same rule runs over three independent looks at it -- one
+            # model answer is one frame's worth of evidence, and the number
+            # saved here should pass the test the overlay applies.
+            reading, _lock = tape_lock.read_locked(
+                lambda look: tape_qwen.read_bytes(data, hint=hint, look=look),
+                budget_s=tape_lock.BUDGET_S,
+            )
+            return reading
         return tape_reader.read_bytes(data)
     except Exception:
-        logger.exception('Clip reading failed for photo %s', photo.id)
+        logger.exception('Tape reading failed for photo %s', photo.id)
         return {
             'usable': False,
-            'reason': 'the clip reader failed on this photo',
+            'reason': 'the tape reader failed on this photo',
             'stage': 'reader',
         }
 
@@ -106,6 +119,36 @@ def _clip_readings(clip: dict) -> list[dict]:
             'confidence': 0.5 if clip.get('low_confidence') else 0.9,
         }
     ]
+
+
+def _qwen_measurement(spec: dict | None, reading: dict) -> dict | None:
+    """The form value a model reading becomes, in the tape endpoint's shape.
+
+    ``tape_measure.measure_clip`` writes a note about the clip's reference
+    face; a model has no clip detector, so the value is converted here and the
+    endpoint says which engine answered instead of claiming a face.
+    """
+    if spec is None or not reading.get('usable'):
+        return None
+    try:
+        millimetres = float(reading.get('reading_mm'))
+    except (TypeError, ValueError):
+        return None
+    if millimetres <= 0:
+        return None
+    value = round(millimetres / 1000.0, 2) if spec['unit'] == 'm' else int(round(millimetres))
+    confidence = reading.get('model_confidence')
+    try:
+        confidence = float(confidence)
+    except (TypeError, ValueError):
+        confidence = 0.6
+    return {
+        'key': spec['key'],
+        'label': spec['label'],
+        'value': value,
+        'unit': spec['unit'],
+        'confidence': round(confidence, 2),
+    }
 
 
 def _can_edit_feature_photos(request, feature) -> bool:
@@ -527,13 +570,17 @@ def _form_key_for(feature, key):
 class FeatureTapeMeasurementView(APIView):
     """POST /api/features/<feature_id>/tape-measurements/
 
-    Reads the numbers printed on a tape in one stored photo and returns the
-    distance between the outermost ones. Nothing is written: the app fills the
-    inspection form with the reading as `actual_*`, and the engineer confirms
-    it against the tape before saving.
+    Reads the printed blade at the measurement point in one stored photo.
+    Qwen VL (``supervision.tape_qwen``, prompt ``tape-v10``) answers when a key
+    is configured; the deterministic blade/clip reader is the fallback. A model
+    answer is locked the way the app's viewfinder locks a frame: three looks at
+    the photo must agree within 15 mm (``supervision.tape_lock``), or the best
+    supported look is returned marked low-confidence. Nothing is written by the
+    reader: the app fills the inspection form with the value as `actual_*`, and
+    the engineer confirms it against the tape before saving.
 
-    The OCR pass is the scale — a tape needs no known-size object and no camera
-    calibration — so this route is the as-built counterpart to the estimator.
+    The tape is the scale — no known-size object and no camera calibration are
+    involved — so this route is the as-built counterpart to the estimator.
     """
 
     def post(self, request, feature_id):
@@ -589,47 +636,92 @@ class FeatureTapeMeasurementView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        if (
-            not tape_measure.ocr_available()
-            and not tape_vision.configured()
-            and not tape_cloud.configured()
-        ):
+        # Which reader answers. ``tape_qwen`` is the model (the reference
+        # backend's tools/qwen_tape.py + tape-v13 prompt), ``tape_reader`` the
+        # local blade/clip detector. With TAPE_ENGINE unset the model is used
+        # whenever a key is configured, so a host can no longer have a key and
+        # still measure with the CV reader by accident.
+        engine = tape_qwen.engine()
+        engine_name = 'tape_qwen' if engine == 'qwen' else 'tape_reader'
+        if engine == 'qwen' and not tape_qwen.key_available():
             return Response(
                 {
                     'detail': (
-                        'Tape OCR is not available on this server (tesseract is not '
-                        'installed). Read the tape into the form by hand.'
+                        'TAPE_ENGINE=qwen is set but no Qwen key is configured. Set '
+                        'QWEN_API_KEY or DASHSCOPE_API_KEY (or OPENROUTER_API_KEY for '
+                        'OpenRouter), or unset TAPE_ENGINE to use the local reader.'
+                    )
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        if engine == 'local' and not tape_measure.ocr_available():
+            return Response(
+                {
+                    'detail': (
+                        'No tape reader is available on this server (tesseract is not '
+                        'installed and no Qwen key is configured). Read the tape into '
+                        'the form by hand.'
                     )
                 },
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
         diagnostics: dict = {}
+        dimension_spec = tape_measure.dimension_spec(element_type, dimension)
+        subject = (
+            dimension_spec['label'].lower().removeprefix('actual ')
+            if dimension_spec
+            else 'measurement'
+        )
         # The clip decides where the reading sits; the tape's own ladder supplies
         # the millimetres. Both are asked for on every measurement, and a clip
         # that cannot be read is reported as a refusal rather than omitted.
-        clip = _clip_summary(_clip_reading(photo))
-        dimension_spec = tape_measure.dimension_spec(element_type, dimension)
+        reading = _clip_reading(photo, subject)
+        clip = _clip_summary(reading)
         # Whether the blade itself is legible and whole is a separate question
-        # from what it reads, and the one the engineer can fix by moving.
-        framing = tape_framing.check_photo(
-            photo,
-            dimension_spec['label'].lower().removeprefix('actual ')
-            if dimension_spec
-            else 'measurement',
-        )
+        # from what it reads, and the one the engineer can fix by moving. It is
+        # a check on the local blade detector; a model reads the whole frame, so
+        # the verdict does not apply to its answer.
+        framing = tape_framing.check_photo(photo, subject) if engine == 'local' else None
         # Policy, changed with the crew 2026-11-25: the capture path takes its
-        # number from the same ``tape_reader`` the live overlay shows, so what the
+        # number from the same reader the live overlay shows, so what the
         # shutter saves and what the viewfinder displayed cannot disagree. The
-        # span-between-printed-numbers reader and the paid model fallbacks are no
+        # span-between-printed-numbers reader and the old paid fallbacks are no
         # longer consulted for this value: measured on the six field photos with
         # a recorded span, that path returned confident numbers on three and all
         # three were wrong (22/23 cm for a 200 mm span, 2/9 cm for 110 mm, 9/10 cm
-        # for 240 mm), with nothing in the response marking them. Both engines
-        # remain available to the other callers that ask for them directly.
-        measurement, note = tape_measure.measure_clip(element_type, dimension, clip)
+        # for 240 mm), with nothing in the response marking them.
+        if engine == 'qwen':
+            measurement = _qwen_measurement(dimension_spec, reading)
+            reported = str(reading.get('notes') or '').strip()
+            if measurement is None:
+                note = reading.get('reason') or (
+                    'Qwen could not read a number on the tape in this photo.'
+                )
+            else:
+                note = (
+                    f'Qwen reads {measurement["value"]} {measurement["unit"]} at the '
+                    'measurement point.'
+                )
+                if reported:
+                    note += f' {reported}'
+                # The lock is the viewfinder's rule, applied here to one photo:
+                # say whether this number earned it, or what the looks did.
+                lock = reading.get('lock')
+                if lock:
+                    note += (
+                        f' Locked on {lock["frames"]} agreeing looks within '
+                        f'{tape_lock.LOCK_TOLERANCE_MM:g} mm.'
+                    )
+                elif reading.get('confidence_note'):
+                    note += f' {reading["confidence_note"]}'
+                note += ' Check it against the blade before saving.'
+        else:
+            measurement, note = tape_measure.measure_clip(element_type, dimension, clip)
         if measurement is None:
-            if framing and not framing['ok']:
+            if engine == 'qwen':
+                pass
+            elif framing and not framing['ok']:
                 # The framing verdict is the one instruction the engineer can act
                 # on with the camera in hand, so it replaces the generic note.
                 note = framing['message']
@@ -638,7 +730,7 @@ class FeatureTapeMeasurementView(APIView):
                     'No tape numbers could be read. Lay the blade along the dimension, '
                     'keep two printed numbers in the frame and avoid glare.'
                 )
-            if clip.get('reason'):
+            if engine == 'local' and clip.get('reason'):
                 # A second, independent diagnosis of the same photo: the blade
                 # may be there and the numbers missing, or the clip missing with
                 # the ladder fine. The app can show it next to the reshoot hint.
@@ -651,7 +743,9 @@ class FeatureTapeMeasurementView(APIView):
                     'notes': note,
                     'clip': clip,
                     'photo_id': str(photo.id),
-                    'engine': 'tape_reader',
+                    'engine': engine_name,
+                    'model': reading.get('model'),
+                    'prompt': reading.get('prompt'),
                     'span': diagnostics.get('span'),
                     'framing': framing,
                     'diagnostics': diagnostics,
@@ -717,7 +811,9 @@ class FeatureTapeMeasurementView(APIView):
                 'notes': note,
                 'clip': clip,
                 'photo_id': str(photo.id),
-                'engine': 'tape_reader',
+                'engine': engine_name,
+                'model': reading.get('model'),
+                'prompt': reading.get('prompt'),
                 'bounds': None,
                 'span': span,
                 'framing': framing,
@@ -772,20 +868,26 @@ class TapeFrameView(APIView):
         spec = tape_measure.dimension_spec(element_type, dimension)
         subject = spec['label'].lower().removeprefix('actual ') if spec else 'measurement'
 
+        # The live overlay and the shutter must not be two opinions: the same
+        # engine reads the frame that will read the saved photo.
+        engine = tape_qwen.engine()
         started = time.monotonic()
         try:
-            reading = tape_reader.read_bytes(data)
+            if engine == 'qwen':
+                reading = tape_qwen.read_bytes(data, hint=subject)
+            else:
+                reading = tape_reader.read_bytes(data)
         except Exception:
             # A frame the reader trips on is a refusal with a stage, never a 500:
             # the viewfinder polls, and one bad frame must not end the session.
-            logger.exception('Live clip reading failed')
+            logger.exception('Live tape reading failed')
             reading = {
                 'usable': False,
-                'reason': 'the clip reader failed on this frame',
+                'reason': 'the tape reader failed on this frame',
                 'stage': 'reader',
             }
         try:
-            framing = tape_framing.check_bytes(data, subject)
+            framing = tape_framing.check_bytes(data, subject) if engine == 'local' else None
         except Exception:
             logger.exception('Live framing check failed')
             framing = None
@@ -794,6 +896,8 @@ class TapeFrameView(APIView):
             {
                 'clip': _clip_summary(reading),
                 'framing': framing,
+                'engine': 'tape_qwen' if engine == 'qwen' else 'tape_reader',
+                'model': reading.get('model'),
                 'elapsed_ms': int((time.monotonic() - started) * 1000),
             }
         )

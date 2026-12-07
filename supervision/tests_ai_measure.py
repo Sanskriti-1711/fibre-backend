@@ -51,11 +51,11 @@ def png_bytes(width=1000, height=800):
 
 
 def live_vision_key() -> str:
-    """The key a live vision test would use, or '' when none is configured."""
+    """The Qwen key a live vision test would use, or '' when none is set."""
     return (
         os.getenv('AI_MEASURE_LLM_API_KEY')
-        or os.getenv('OPENAI_API_KEY')
-        or os.getenv('GEMINI_API_KEY')
+        or os.getenv('QWEN_API_KEY')
+        or os.getenv('DASHSCOPE_API_KEY')
         or ''
     ).strip()
 
@@ -276,15 +276,33 @@ class ElementFromLayerNameTests(SimpleTestCase):
 
 
 class VisionConfigTests(SimpleTestCase):
-    """Explicit overrides first, then whichever provider key the project has."""
+    """Qwen is the only vision provider, and its key is what switches it on."""
+
+    DASHSCOPE_URL = 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions'
 
     def config(self, **env):
         with mock.patch.dict(os.environ, env, clear=True):
             return ai_measure._vision_config()
 
+    def test_no_key_at_all_means_no_vision(self):
+        self.assertIsNone(self.config())
+
+    def test_a_dashscope_key_uses_the_compatible_route(self):
+        self.assertEqual(
+            self.config(DASHSCOPE_API_KEY='ds-test'),
+            (self.DASHSCOPE_URL, 'ds-test', 'qwen3-vl-plus'),
+        )
+
+    def test_the_qwen_key_is_the_same_provider(self):
+        self.assertEqual(
+            self.config(QWEN_API_KEY='qw-test'),
+            (self.DASHSCOPE_URL, 'qw-test', 'qwen3-vl-plus'),
+        )
+
     def test_explicit_settings_win(self):
         self.assertEqual(
             self.config(
+                QWEN_API_KEY='qw-test',
                 AI_MEASURE_LLM_URL='https://llm.example/v1/chat/completions',
                 AI_MEASURE_LLM_API_KEY='sk-measure',
                 AI_MEASURE_LLM_MODEL='vision-x',
@@ -292,45 +310,19 @@ class VisionConfigTests(SimpleTestCase):
             ('https://llm.example/v1/chat/completions', 'sk-measure', 'vision-x'),
         )
 
-    def test_the_project_openai_key_is_the_fallback(self):
-        self.assertEqual(
-            self.config(OPENAI_API_KEY='sk-project'),
-            ('https://api.openai.com/v1/chat/completions', 'sk-project', 'gpt-4o-mini'),
-        )
-
-    def test_an_explicit_key_beats_the_openai_key(self):
-        url, key, _ = self.config(
-            OPENAI_API_KEY='sk-project', AI_MEASURE_LLM_API_KEY='sk-measure'
-        )
-
-        self.assertEqual((url, key), ('https://api.openai.com/v1/chat/completions', 'sk-measure'))
-
     def test_a_blank_override_falls_through(self):
         self.assertEqual(
-            self.config(OPENAI_API_KEY='sk-project', AI_MEASURE_LLM_MODEL=''),
-            ('https://api.openai.com/v1/chat/completions', 'sk-project', 'gpt-4o-mini'),
+            self.config(QWEN_API_KEY='qw-test', AI_MEASURE_LLM_MODEL='', QWEN_MODEL=''),
+            (self.DASHSCOPE_URL, 'qw-test', 'qwen3-vl-plus'),
         )
 
-    def test_a_gemini_key_uses_the_compatible_route(self):
-        # Gemini answers the OpenAI chat-completions shape on its own host, and
-        # an OpenAI model name sent there is a 404, so the default model has to
-        # follow the key rather than be a single constant.
-        self.assertEqual(
-            self.config(GEMINI_API_KEY='gm-test'),
-            (
-                'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
-                'gm-test',
-                'gemini-3-flash-preview',
-            ),
+    def test_the_qwen_base_url_overrides_the_dashscope_host(self):
+        url, _, _ = self.config(
+            QWEN_API_KEY='qw-test',
+            QWEN_BASE_URL='http://localhost:8000/v1/chat/completions',
         )
 
-    def test_the_openai_key_beats_the_gemini_one(self):
-        url, key, model = self.config(OPENAI_API_KEY='sk-project', GEMINI_API_KEY='gm-test')
-
-        self.assertEqual((url, key, model), ('https://api.openai.com/v1/chat/completions', 'sk-project', 'gpt-4o-mini'))
-
-    def test_no_key_at_all_means_no_vision(self):
-        self.assertIsNone(self.config())
+        self.assertEqual(url, 'http://localhost:8000/v1/chat/completions')
 
 
 class ObserveTests(SimpleTestCase):
@@ -353,7 +345,7 @@ class ObserveTests(SimpleTestCase):
 
     def test_the_photo_is_sent_as_a_data_url_and_the_json_reply_parsed(self):
         fenced = '```json\n{"element": "trench", "reference": {"kind": "brick"}}\n```'
-        with mock.patch.dict(os.environ, {'OPENAI_API_KEY': 'sk-test'}, clear=True), mock.patch(
+        with mock.patch.dict(os.environ, {'QWEN_API_KEY': 'qw-test'}, clear=True), mock.patch(
             'requests.post', return_value=self.reply(fenced)
         ) as post:
             observation = ai_measure.observe(self.photo, 'trench')
@@ -364,45 +356,33 @@ class ObserveTests(SimpleTestCase):
         self.assertIn('data:image/jpeg;base64,', sent['data'])
         self.assertIn('expected to be a trench', sent['data'])
 
-    def test_the_gemini_route_sends_no_token_cap(self):
-        # A 200-token cap ended Gemini's reply mid-object (finish_reason length),
-        # so the estimator saw an unparsable answer and fell back every time.
-        with mock.patch.dict(os.environ, {'GEMINI_API_KEY': 'gm-test'}, clear=True), mock.patch(
+    def test_the_qwen_route_keeps_the_token_cap(self):
+        with mock.patch.dict(os.environ, {'QWEN_API_KEY': 'qw-test'}, clear=True), mock.patch(
             'requests.post', return_value=self.reply('{"element": "trench"}')
         ) as post:
             ai_measure.observe(self.photo, 'trench')
 
         sent = json.loads(post.call_args.kwargs['data'])
-        self.assertEqual(sent['model'], 'gemini-3-flash-preview')
-        self.assertNotIn('max_tokens', sent)
-        self.assertEqual(sent['reasoning_effort'], 'low')
-
-    def test_the_openai_route_keeps_the_token_cap(self):
-        with mock.patch.dict(os.environ, {'OPENAI_API_KEY': 'sk-test'}, clear=True), mock.patch(
-            'requests.post', return_value=self.reply('{"element": "trench"}')
-        ) as post:
-            ai_measure.observe(self.photo, 'trench')
-
-        sent = json.loads(post.call_args.kwargs['data'])
+        self.assertEqual(sent['model'], 'qwen3-vl-plus')
         self.assertEqual(sent['max_tokens'], 200)
         self.assertNotIn('reasoning_effort', sent)
 
     def test_an_error_response_falls_back_to_the_design_values(self):
         failure = mock.Mock(status_code=500)
-        with mock.patch.dict(os.environ, {'OPENAI_API_KEY': 'sk-test'}, clear=True), mock.patch(
+        with mock.patch.dict(os.environ, {'QWEN_API_KEY': 'qw-test'}, clear=True), mock.patch(
             'requests.post', return_value=failure
         ):
             self.assertIsNone(ai_measure.observe(self.photo, 'trench'))
 
     def test_a_prose_reply_is_ignored(self):
-        with mock.patch.dict(os.environ, {'OPENAI_API_KEY': 'sk-test'}, clear=True), mock.patch(
+        with mock.patch.dict(os.environ, {'QWEN_API_KEY': 'qw-test'}, clear=True), mock.patch(
             'requests.post',
             return_value=self.reply('I think the depth is about 900 mm.'),
         ):
             self.assertIsNone(ai_measure.observe(self.photo, 'trench'))
 
     def test_a_network_failure_falls_back_to_the_design_values(self):
-        with mock.patch.dict(os.environ, {'OPENAI_API_KEY': 'sk-test'}, clear=True), mock.patch(
+        with mock.patch.dict(os.environ, {'QWEN_API_KEY': 'qw-test'}, clear=True), mock.patch(
             'requests.post', side_effect=ConnectionError('no route')
         ):
             self.assertIsNone(ai_measure.observe(self.photo, 'trench'))
@@ -427,6 +407,18 @@ class LocalEvidenceMixin:
         self.addCleanup(setattr, image_field, 'storage', original_storage)
 
 
+# The endpoint is switched off with its route: supervision/urls.py has no
+# ai-measurements path, so these tests would only prove the 404 the disabled
+# route returns. The view and the tests stay in the tree as the spec for when
+# the route comes back -- delete this decorator together with the comment in
+# urls.py.
+AI_MEASUREMENTS_ROUTE_OFF = unittest.skip(
+    'AI measurements is turned off: supervision/urls.py no longer routes '
+    'ai-measurements. Re-enable the path and remove this decorator.'
+)
+
+
+@AI_MEASUREMENTS_ROUTE_OFF
 @override_settings(EVIDENCE_S3_BUCKET='', EVIDENCE_PUBLIC_BASE_URL='')
 class FeatureAiMeasurementEndpointTests(LocalEvidenceMixin, TestCase):
     """The proposal endpoint: one photo in, a sourced estimate out, no writes."""
@@ -555,6 +547,25 @@ class FeatureAiMeasurementEndpointTests(LocalEvidenceMixin, TestCase):
         self.assertEqual(self.feature.photos.count(), 1)
 
 
+class AiMeasurementRouteIsOffTests(TestCase):
+    """Pins the decision: AI measurement is off, tape is the only reading path.
+
+    The path is absent from supervision/urls.py, and this fails the day one is
+    added back without the endpoint tests above being re-enabled with it -- the
+    app hides its card and route for the same reason.
+    """
+
+    def test_the_ai_measurement_route_is_not_served(self):
+        response = APIClient().post(
+            '/api/features/00000000-0000-0000-0000-000000000000/ai-measurements/',
+            {},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+
+@AI_MEASUREMENTS_ROUTE_OFF
 @override_settings(EVIDENCE_S3_BUCKET='', EVIDENCE_PUBLIC_BASE_URL='')
 class LiveVisionEndToEndTests(LocalEvidenceMixin, TestCase):
     """One real image through the vision model and the endpoint the app calls.
@@ -570,7 +581,7 @@ class LiveVisionEndToEndTests(LocalEvidenceMixin, TestCase):
     def setUp(self):
         if not live_vision_key():
             raise unittest.SkipTest(
-                'No vision key: set OPENAI_API_KEY, GEMINI_API_KEY or AI_MEASURE_LLM_API_KEY.'
+                'No vision key: set QWEN_API_KEY, DASHSCOPE_API_KEY or AI_MEASURE_LLM_API_KEY.'
             )
         self.pin_local_evidence()
         self.engineer = make_user('ai-measure-live@example.com', role=User.Role.ENGINEER)

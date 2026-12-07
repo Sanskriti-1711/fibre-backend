@@ -23,9 +23,9 @@ read a blade at all reads three numbers on it.
 Nothing is written here. The endpoint hands the reading to the app and the
 engineer confirms it.
 
-Env: the provider resolution is ``ai_measure``'s — ``AI_MEASURE_LLM_API_KEY``,
-then ``OPENAI_API_KEY``, then ``GEMINI_API_KEY`` — but the reader only runs on a
-host that also sets ``TAPE_VISION=1``.
+Env: the provider resolution is ``ai_measure``'s — Qwen (``QWEN_API_KEY`` /
+``DASHSCOPE_API_KEY``, overridable with ``AI_MEASURE_LLM_*``) — but the reader
+only runs on a host that also sets ``TAPE_VISION=1``.
 
 It is off by default because the span it reports is the span of the blade, not
 the span of the object. On the six Madipakkam field photos (2026-11-22) the
@@ -169,12 +169,7 @@ def _ask(url: str, key: str, model: str, data_url: str) -> dict | None:
         ],
         'temperature': 0.0,
     }
-    if 'generativelanguage.googleapis.com' not in url:
-        payload['max_tokens'] = ai_measure.MAX_REPLY_TOKENS
-    else:
-        # Gemini 3 reasons before answering and bills those tokens; this keeps
-        # the reply quick on a host with a user waiting.
-        payload['reasoning_effort'] = 'low'
+    payload['max_tokens'] = ai_measure.MAX_REPLY_TOKENS
     try:
         response = requests.post(
             url,

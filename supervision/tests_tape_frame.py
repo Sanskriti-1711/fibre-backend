@@ -11,6 +11,7 @@ so what is pinned here is the contract around it rather than the detector:
 """
 
 import io
+import os
 from unittest import mock
 
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -23,6 +24,10 @@ from testutils.factories import make_user
 from users.models import User
 
 URL = '/api/tape/frame/'
+
+# These frames go through the deterministic reader; a configured key must not
+# turn a unit test into a paid model call.
+os.environ.setdefault('TAPE_ENGINE', 'local')
 
 
 def jpeg_bytes(size=(240, 320), colour=(128, 128, 128)):

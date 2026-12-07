@@ -14,6 +14,7 @@ Tesseract is stubbed in every test, so the suite never needs the binary.
 """
 
 import io
+import os
 from types import SimpleNamespace
 from unittest import mock
 
@@ -25,12 +26,16 @@ from rest_framework.test import APIClient
 
 from assignments.models import AssignmentJob
 from projects.models import Feature
-from supervision import tape_cloud, tape_measure
+from supervision import tape_measure
 from supervision.models import FeaturePhoto
 from supervision.storage import LocalEvidenceStorage, reset_evidence_storage
 from supervision.tests_ai_measure import LocalEvidenceMixin, png_bytes
 from testutils.factories import make_feature, make_ftth_project, make_survey_copy, make_user
 from users.models import User
+
+# These tests cover the deterministic reader; a key in the repo's `.env` must
+# not route them at a paid model.
+os.environ.setdefault('TAPE_ENGINE', 'local')
 
 
 def cm_readings(*values):
@@ -411,15 +416,13 @@ class FeatureTapeMeasurementEndpointTests(LocalEvidenceMixin, TestCase):
         # No engine at all: no tesseract, no vision key, no Cloud Vision key.
         with mock.patch(
             'supervision.tape_measure.ocr_available', return_value=False
-        ), mock.patch(
-            'supervision.tape_vision.configured', return_value=False
-        ), mock.patch('supervision.tape_cloud.configured', return_value=False):
+        ), mock.patch('supervision.tape_vision.configured', return_value=False):
             response = self.post(
                 photo_id=str(self.photo.id), element_type='trench', dimension='depth'
             )
 
         self.assertEqual(response.status_code, 503)
-        self.assertIn('OCR', response.json()['detail'])
+        self.assertIn('tape reader', response.json()['detail'])
 
     def test_an_unknown_element_type_is_refused(self):
         response = self.post(photo_id=str(self.photo.id), element_type='spaceship', dimension='depth')
@@ -483,10 +486,6 @@ class FeatureTapeMeasurementEndpointTests(LocalEvidenceMixin, TestCase):
             'supervision.views.tape_reader.read_bytes',
             return_value=self.clip(stage='numbers', reason='no scale'),
         ), mock.patch(
-            'supervision.tape_cloud.configured', return_value=True
-        ), mock.patch(
-            'supervision.tape_cloud.read_tape', side_effect=AssertionError('cloud consulted')
-        ), mock.patch(
             'supervision.tape_vision.configured', return_value=True
         ), mock.patch(
             'supervision.tape_vision.read_tape', side_effect=AssertionError('vision consulted')
@@ -511,7 +510,7 @@ class FeatureTapeMeasurementEndpointTests(LocalEvidenceMixin, TestCase):
             return_value=self.clip(
                 stage='numbers', reason='too few printed numbers were readable to set a scale'
             ),
-        ), mock.patch('supervision.tape_cloud.configured', return_value=False):
+        ):
             response = self.post(
                 photo_id=str(self.photo.id), element_type='trench', dimension='depth'
             )
@@ -659,62 +658,3 @@ class ThresholdingTests(SimpleTestCase):
         flat = Image.new('L', (300, 120), 200)
 
         self.assertIs(tape_measure._digit_strip(flat), flat)
-
-
-class CloudFallbackTests(SimpleTestCase):
-    """Cloud Vision is the fallback engine, and only with a key configured."""
-
-    def words(self):
-        boxes = ((80, 140), (280, 340), (480, 540))
-        return [
-            {
-                'description': str(value),
-                'boundingPoly': {
-                    'vertices': [
-                        {'x': left, 'y': 40},
-                        {'x': right, 'y': 40},
-                        {'x': right, 'y': 90},
-                        {'x': left, 'y': 90},
-                    ]
-                },
-            }
-            for value, (left, right) in zip((10, 20, 30), boxes)
-        ]
-
-    def test_without_a_key_the_fallback_is_inert(self):
-        with override_settings(GOOGLE_VISION_API_KEY=''):
-            self.assertFalse(tape_cloud.configured())
-            self.assertIsNone(tape_cloud.read_tape_bytes(png_bytes(200, 100)))
-
-    def test_word_boxes_become_an_increasing_run(self):
-        run = tape_measure._reading_run(
-            tape_measure._cluster_tokens(tape_cloud._tokens(self.words(), 1000, 200))
-        )
-
-        self.assertEqual([token['value'] for token in run], [10, 20, 30])
-
-    @override_settings(GOOGLE_VISION_API_KEY='test-key')
-    def test_a_cloud_read_comes_back_in_the_same_shape(self):
-        body = {
-            'responses': [
-                {'textAnnotations': [{'description': '10 20 30'}] + self.words()}
-            ]
-        }
-        response = mock.Mock()
-        response.raise_for_status.return_value = None
-        response.json.return_value = body
-
-        with mock.patch('supervision.tape_cloud.requests.post', return_value=response):
-            read = tape_cloud.read_tape_bytes(png_bytes(1000, 200))
-
-        self.assertEqual(read['engine'], 'google-vision')
-        self.assertEqual(read['unit'], 'cm')
-        self.assertEqual([row['value'] for row in read['readings']], [10, 20, 30])
-
-    @override_settings(GOOGLE_VISION_API_KEY='test-key')
-    def test_a_failed_cloud_call_is_not_an_error(self):
-        response = mock.Mock()
-        response.raise_for_status.side_effect = RuntimeError('403 forbidden')
-
-        with mock.patch('supervision.tape_cloud.requests.post', return_value=response):
-            self.assertIsNone(tape_cloud.read_tape_bytes(png_bytes(200, 100)))

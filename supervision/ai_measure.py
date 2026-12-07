@@ -12,12 +12,16 @@ here turns those into millimetres — so a hallucinated number cannot reach
 plane with: a brick lying on the surface does not scale a depth seen on the
 far wall, because the two are at different distances from the camera.
 
+Qwen is the only vision provider: DashScope's OpenAI-compatible route, or any
+OpenAI-compatible gateway that serves Qwen. The model is never trusted with a
+measurement, only with what it sees (see above).
+
 Env (all optional; unset means deterministic values only):
-  AI_MEASURE_LLM_URL      — e.g. https://api.openai.com/v1/chat/completions
-  AI_MEASURE_LLM_API_KEY  — bearer token (falls back to OPENAI_API_KEY, then
-                            GEMINI_API_KEY via Gemini's OpenAI-compatible route)
-  AI_MEASURE_LLM_MODEL    — model name (default: gpt-4o-mini, or
-                            gemini-3-flash-preview when only a Gemini key is set)
+  QWEN_API_KEY / DASHSCOPE_API_KEY — the DashScope key (DST key or sk- key)
+  QWEN_BASE_URL             — OpenAI-compatible chat-completions endpoint
+                              (default: DashScope's compatible-mode route)
+  QWEN_MODEL                — model name (default: qwen3-vl-plus)
+  AI_MEASURE_LLM_*          — explicit URL/key/model override of the three
 """
 
 from __future__ import annotations
@@ -252,61 +256,41 @@ VISION_PROMPT = (
 )
 
 
-OPENAI_VISION_URL = 'https://api.openai.com/v1/chat/completions'
-OPENAI_VISION_MODEL = 'gpt-4o-mini'
-
-# Gemini speaks the OpenAI chat-completions shape on this route, so a project
-# that already holds `GEMINI_API_KEY` for its other AI features gets vision
-# without provisioning a second provider.
-GEMINI_VISION_URL = (
-    'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions'
-)
-GEMINI_VISION_MODEL = 'gemini-3-flash-preview'
+# DashScope's OpenAI-compatible route. The international host and the China
+# host serve the same API; override with QWEN_BASE_URL when the key belongs to
+# the other one, or point it at a self-hosted vLLM/Ollama gateway.
+QWEN_URL = 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions'
+QWEN_MODEL = 'qwen3-vl-plus'
 
 # Enough for the JSON reply, and a hard stop for a model that starts writing
-# prose. Gemini counts its own reasoning against the same budget, so this cap
-# truncates its reply mid-object and is not sent there.
+# prose.
 MAX_REPLY_TOKENS = 200
 
 
 def _vision_config() -> tuple[str, str, str] | None:
-    """Where to send the photo, or None when no model is configured.
+    """Where to send the photo, or None when no Qwen key is configured.
 
-    `AI_MEASURE_LLM_*` is the explicit override. Without it the deployment uses
-    whichever provider key it already has: `OPENAI_API_KEY` first because it is
-    the widest choice, then `GEMINI_API_KEY`, whose models are reached through
-    the OpenAI-compatible route. The provider decides the default URL and model,
-    because a Gemini model name sent to OpenAI answers 404 and vice versa. No
-    key at all means the estimator still answers from the design and catalogue
-    values.
+    There is one provider: Qwen. `AI_MEASURE_LLM_*` is the explicit override,
+    `QWEN_*` the provider-specific one, and DashScope's compatible-mode host
+    with `qwen3-vl-plus` the defaults. No key at all means the estimator still
+    answers from the design and catalogue values.
     """
-    explicit_key = (os.getenv('AI_MEASURE_LLM_API_KEY') or '').strip()
-    openai_key = (os.getenv('OPENAI_API_KEY') or '').strip()
-    gemini_key = (os.getenv('GEMINI_API_KEY') or '').strip()
-    if explicit_key:
-        key, default_url, default_model = (
-            explicit_key,
-            OPENAI_VISION_URL,
-            OPENAI_VISION_MODEL,
-        )
-    elif openai_key:
-        key, default_url, default_model = (
-            openai_key,
-            OPENAI_VISION_URL,
-            OPENAI_VISION_MODEL,
-        )
-    elif gemini_key:
-        key, default_url, default_model = (
-            gemini_key,
-            GEMINI_VISION_URL,
-            GEMINI_VISION_MODEL,
-        )
-    else:
+    key = (
+        (os.getenv('AI_MEASURE_LLM_API_KEY') or '').strip()
+        or (os.getenv('QWEN_API_KEY') or '').strip()
+        or (os.getenv('DASHSCOPE_API_KEY') or '').strip()
+    )
+    if not key:
         return None
-    url = (os.getenv('AI_MEASURE_LLM_URL') or '').strip() or default_url
+    url = (
+        (os.getenv('AI_MEASURE_LLM_URL') or '').strip()
+        or (os.getenv('QWEN_BASE_URL') or '').strip()
+        or QWEN_URL
+    )
     model = (
         (os.getenv('AI_MEASURE_LLM_MODEL') or '').strip()
-        or default_model
+        or (os.getenv('QWEN_MODEL') or '').strip()
+        or QWEN_MODEL
     )
     return url, key, model
 
@@ -380,12 +364,7 @@ def observe(photo, element_type: str) -> dict | None:
         ],
         'temperature': 0.0,
     }
-    if 'generativelanguage.googleapis.com' not in url:
-        payload['max_tokens'] = MAX_REPLY_TOKENS
-    else:
-        # Gemini 3 reasons before it answers and bills those tokens too, which
-        # cost 7.9s here against 1.7s at this setting for the same JSON.
-        payload['reasoning_effort'] = 'low'
+    payload['max_tokens'] = MAX_REPLY_TOKENS
     try:
         resp = requests.post(
             url,

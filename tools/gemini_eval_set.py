@@ -86,6 +86,9 @@ PROMPT_VERSION = 'tape-v8'
 # DashScope's OpenAI-compatible route. The international host and the China host
 # serve the same API; override with QWEN_BASE_URL or AI_MEASURE_LLM_URL when a
 # project's key belongs to the other one (or to OpenRouter, vLLM, Ollama…).
+GEMINI_URL = (
+    'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions'
+)
 QWEN_URL = 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions'
 QWEN_MODEL = 'qwen3-vl-plus'
 
@@ -521,10 +524,10 @@ def _env_file_key(name: str) -> str:
 def config(provider: str = 'auto') -> tuple[str, str, str, str] | None:
     """(provider, url, key, model) for the endpoint this run will call.
 
-    `ai_measure._vision_config()` prefers ``OPENAI_API_KEY`` over every other
-    key, and a host that has one would send this harness's model names to
-    OpenAI — which answers 404 "model not found" for every photo and reads
-    exactly like a broken model. So the provider is resolved here, explicitly.
+    `ai_measure._vision_config()` answers for Qwen, and a host that also holds a
+    Gemini key would send one provider's model names to the other's host —
+    which answers 404 "model not found" for every photo and reads exactly like a
+    broken model. So the provider is resolved here, explicitly.
 
     ``auto`` means: a configured ``AI_MEASURE_LLM_URL`` is the endpoint, and
     otherwise Gemini. That is what makes the same harness run against Gemini,
@@ -543,7 +546,7 @@ def config(provider: str = 'auto') -> tuple[str, str, str, str] | None:
         key = explicit_key or (os.getenv('GEMINI_API_KEY') or '').strip() or _env_file_key(
             'GEMINI_API_KEY'
         )
-        url = explicit_url or ai_measure.GEMINI_VISION_URL
+        url = explicit_url or GEMINI_URL
         model = explicit_model or 'gemini-3-flash-preview'
         return 'gemini', url, key, model
 

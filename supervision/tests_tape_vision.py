@@ -35,7 +35,7 @@ class VisionTapeTests(SimpleTestCase):
     """The model is asked about a blade, and its answer is guarded like OCR."""
 
     def read(self, *responses, env=None):
-        environment = {'GEMINI_API_KEY': 'gm-test'} if env is None else env
+        environment = {'QWEN_API_KEY': 'qw-test'} if env is None else env
         posted = []
 
         def post(url, **kwargs):
@@ -49,11 +49,11 @@ class VisionTapeTests(SimpleTestCase):
         return result, posted
 
     def test_the_reader_is_off_unless_asked_for(self):
-        with mock.patch.dict(os.environ, {'GEMINI_API_KEY': 'gm-test'}, clear=True):
+        with mock.patch.dict(os.environ, {'QWEN_API_KEY': 'qw-test'}, clear=True):
             self.assertFalse(tape_vision.configured())
 
         with mock.patch.dict(
-            os.environ, {'GEMINI_API_KEY': 'gm-test', 'TAPE_VISION': '1'}, clear=True
+            os.environ, {'QWEN_API_KEY': 'qw-test', 'TAPE_VISION': '1'}, clear=True
         ):
             self.assertTrue(tape_vision.configured())
 
@@ -130,7 +130,7 @@ class VisionTapeTests(SimpleTestCase):
 
         self.assertIsNone(self.read(failed)[0])
 
-    def test_the_gemini_route_is_used_when_only_that_key_exists(self):
+    def test_the_default_endpoint_is_dashscope(self):
         _, posted = self.read(reply([2, 3, 4]))
 
-        self.assertIn('generativelanguage.googleapis.com', posted[0])
+        self.assertIn('dashscope', posted[0])

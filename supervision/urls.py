@@ -4,7 +4,8 @@ from supervision.dashboard import DashboardSummaryAPIView
 from supervision.export import ProjectExportAPIView
 from supervision.report import ProjectAsBuiltReportAPIView
 from supervision.views import (
-    FeatureAiMeasurementView,
+    # AI measurements is turned off: tape measurement is the only reading path.
+    # FeatureAiMeasurementView,
     FeatureDecisionListView,
     FeatureDesignRevisionView,
     FeaturePhotoDetailView,
@@ -43,11 +44,12 @@ urlpatterns = [
     ),
     path('projects/<uuid:project_id>/decisions/', ProjectDecisionListView.as_view()),
     path('features/<uuid:feature_id>/photos/', FeaturePhotosView.as_view()),
-    # Proposes dimensions from one stored photo; writes nothing.
-    path(
-        'features/<uuid:feature_id>/ai-measurements/',
-        FeatureAiMeasurementView.as_view(),
-    ),
+    # AI measurements is turned off: tape measurement is the only reading path.
+    # The view stays in supervision/views.py for when it comes back.
+    # path(
+    #     'features/<uuid:feature_id>/ai-measurements/',
+    #     FeatureAiMeasurementView.as_view(),
+    # ),
     # Reads a tape measure in one stored photo and returns the span it covers;
     # writes nothing, the engineer confirms the form.
     path(
