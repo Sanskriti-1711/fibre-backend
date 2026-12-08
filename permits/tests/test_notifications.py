@@ -625,6 +625,66 @@ class ReviewPathTests(PermitNotificationTestCase):
             3,
         )
 
+    def test_the_inbound_sync_path_locks_the_row_before_moving_it(self):
+        """The webhook/CSV path re-reads under the lock, so a replay is refused."""
+        from permits import sync
+
+        submission = self.submit()[0]
+        stale = PermitSubmission.objects.get(pk=submission.pk)
+
+        with (
+            mock.patch.object(
+                sync, 'locked_submission', wraps=sync.locked_submission
+            ) as locked,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            sync.ingest_inbound(submission, PermitSubmission.STATUS_UNDER_REVIEW)
+            with self.assertRaises(ValueError):
+                sync.ingest_inbound(stale, PermitSubmission.STATUS_UNDER_REVIEW)
+
+        self.assertEqual(locked.call_count, 2)
+        self.assertEqual(
+            PermitEvent.objects.filter(
+                permit__submission=submission, event='UNDER_REVIEW'
+            ).count(),
+            3,
+        )
+
+    def test_the_poller_rechecks_the_locked_row_before_applying(self):
+        """A row that moved after the scan is not transitioned a second time."""
+        from permits import sync
+
+        submission = self.submit()[0]
+
+        class _CompetingAdapter:
+            """Moves the row itself, then proposes the status it just applied."""
+
+            name = 'test_competing'
+            description = 'stale opinion for the lock test'
+
+            def is_enabled(self):
+                return True
+
+            def poll(self, sub):
+                sync.ingest_inbound(sub, PermitSubmission.STATUS_UNDER_REVIEW)
+                return sync.SyncResult(to_status=PermitSubmission.STATUS_UNDER_REVIEW)
+
+        with (
+            mock.patch.dict(sync.ADAPTERS, {'test_competing': _CompetingAdapter()}),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            result = sync.poll_all(adapter_names=['test_competing'])
+
+        self.assertEqual(result['applied'], [])
+        self.assertEqual(len(result['errors']), 1)
+        self.assertIn('moved after the scan', result['errors'][0]['error'])
+        self.assertEqual(
+            PermitEvent.objects.filter(
+                permit__submission=submission, event='UNDER_REVIEW'
+            ).count(),
+            3,
+        )
+
 
 # ======================================================================
 # Renewal reminders

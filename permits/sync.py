@@ -54,10 +54,11 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
+from django.db import transaction
 from django.utils import timezone
 
 from .models import PermitSubmission
-from .submissions import ALLOWED_TRANSITIONS, transition_submission
+from .submissions import ALLOWED_TRANSITIONS, locked_submission, transition_submission
 
 logger = logging.getLogger(__name__)
 
@@ -379,13 +380,12 @@ def poll_all(
                 }
             )
             continue
-        before_status = sub.status
         if dry_run:
             applied.append(
                 {
                     'submission_id': str(sub.id),
                     'project_id': str(sub.project_id),
-                    'from': before_status,
+                    'from': sub.status,
                     'to': opinion.to_status,
                     'adapter': chosen_adapter.name if chosen_adapter else '?',
                     'reference': opinion.reference or sub.reference or '',
@@ -395,21 +395,40 @@ def poll_all(
             )
             continue
         try:
-            transition_submission(
-                sub,
-                opinion.to_status,
-                user=None,
-                reference=opinion.reference,
-                notes=opinion.notes,
-                conditions=opinion.conditions,
-                expiry_date=opinion.expiry_date,
-                sync_source=chosen_adapter.name if chosen_adapter else 'portal',
-            )
+            # The scan read this row before the adapter ran; another actor (an
+            # emailed decision, the tracker, a second poller) may have moved it
+            # since. Lock and re-read, then re-check the edge against what the
+            # row actually says now, so a poll cannot replay a status.
+            with transaction.atomic():
+                locked = locked_submission(sub)
+                from_status = locked.status
+                if opinion.to_status not in ALLOWED_TRANSITIONS.get(from_status, frozenset()):
+                    errors.append(
+                        {
+                            'submission_id': str(sub.id),
+                            'adapter': chosen_adapter.name if chosen_adapter else '?',
+                            'error': (
+                                f'Adapter proposed illegal edge {from_status} -> '
+                                f'{opinion.to_status} (the row moved after the scan)'
+                            ),
+                        }
+                    )
+                    continue
+                transition_submission(
+                    locked,
+                    opinion.to_status,
+                    user=None,
+                    reference=opinion.reference,
+                    notes=opinion.notes,
+                    conditions=opinion.conditions,
+                    expiry_date=opinion.expiry_date,
+                    sync_source=chosen_adapter.name if chosen_adapter else 'portal',
+                )
             applied.append(
                 {
                     'submission_id': str(sub.id),
                     'project_id': str(sub.project_id),
-                    'from': before_status,
+                    'from': from_status,
                     'to': opinion.to_status,
                     'adapter': chosen_adapter.name if chosen_adapter else '?',
                     'reference': opinion.reference or sub.reference or '',
@@ -454,26 +473,34 @@ def ingest_inbound(
 
     Validates the edge and calls transition_submission with the supplied
     sync_source so the audit trail records how the state arrived.
+
+    The row is re-read under a lock first: a webhook and a CSV import (or two
+    webhooks for the same portal event) can carry the same ``to_status`` off a
+    stale instance, and only the locked status decides whether the edge is
+    legal. The second one sees the new status and raises instead of writing a
+    duplicate set of events.
     """
     if to_status not in ALLOWED_TRANSITIONS:
         msg = f'Unknown submission status: {to_status}'
         raise ValueError(msg)
-    if to_status not in ALLOWED_TRANSITIONS.get(submission.status, frozenset()):
-        msg = (
-            f"Invalid transition {submission.status} -> {to_status} "
-            f"(allowed: {sorted(ALLOWED_TRANSITIONS.get(submission.status, frozenset())) or 'none'})"
+    with transaction.atomic():
+        locked = locked_submission(submission)
+        if to_status not in ALLOWED_TRANSITIONS.get(locked.status, frozenset()):
+            msg = (
+                f"Invalid transition {locked.status} -> {to_status} "
+                f"(allowed: {sorted(ALLOWED_TRANSITIONS.get(locked.status, frozenset())) or 'none'})"
+            )
+            raise ValueError(msg)
+        return transition_submission(
+            locked,
+            to_status,
+            user=None,
+            reference=reference,
+            notes=notes,
+            conditions=conditions,
+            expiry_date=expiry_date,
+            sync_source=sync_source,
         )
-        raise ValueError(msg)
-    return transition_submission(
-        submission,
-        to_status,
-        user=None,
-        reference=reference,
-        notes=notes,
-        conditions=conditions,
-        expiry_date=expiry_date,
-        sync_source=sync_source,
-    )
 
 
 def ingest_csv(text: str, sync_source: str = 'portal') -> dict[str, Any]:
