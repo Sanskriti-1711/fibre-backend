@@ -401,29 +401,52 @@ SIMPLE_JWT = {
 # Degrades rather than fails, like every other permit integration (see
 # `.env.example`): with no credentials the messages are printed to the console
 # instead of reaching for the network, and with no PERMIT_NOTIFY_EMAIL nobody
-# is emailed at all. Local development therefore needs nothing configured; a
-# deployed host sets EMAIL_HOST_USER + EMAIL_HOST_PASSWORD — a Gmail *app
-# password*, since Gmail rejects the account password for SMTP — plus
-# PERMIT_NOTIFY_EMAIL and PERMITS_PUBLIC_BASE_URL.
+# is emailed at all. Local development therefore needs nothing configured.
+#
+# Three transports, chosen from the environment in this order:
+#
+# * RESEND_API_KEY set -> the HTTPS email API (config.email_backend).
+#   Render's free plan refuses outbound SMTP on 25/465/587, which is why the
+#   deployed service failed every send with `OSError: [Errno 101] Network is
+#   unreachable` while the same Gmail credential worked locally. Port 443 is
+#   not blocked, so this is the deployed transport.
+# * EMAIL_HOST_USER set -> SMTP (a Gmail *app password* in development; Gmail
+#   rejects the account password).
+# * neither -> console backend: the message is printed, not sent.
+_RESEND_API_KEY = os.getenv('RESEND_API_KEY', '').strip()
 _EMAIL_HOST_USER = os.getenv('EMAIL_HOST_USER', '')
 EMAIL_HOST = os.getenv('EMAIL_HOST', 'smtp.gmail.com')
 EMAIL_PORT = int(os.getenv('EMAIL_PORT', '587'))
 EMAIL_USE_TLS = os.getenv('EMAIL_USE_TLS', 'true').lower() == 'true'
 EMAIL_HOST_USER = _EMAIL_HOST_USER
 EMAIL_HOST_PASSWORD = os.getenv('EMAIL_HOST_PASSWORD', '')
-# A stalled SMTP handshake must not pin a worker (same reasoning as the bounded
-# database connect above).
+# A stalled SMTP handshake (or HTTP call) must not pin a worker (same reasoning
+# as the bounded database connect above).
 EMAIL_TIMEOUT = int(os.getenv('EMAIL_TIMEOUT', '20'))
-# Gmail refuses a From that is not the authenticated account (or a verified
-# alias), so the authenticated address is the default sender.
-DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', _EMAIL_HOST_USER or 'ftth-permits@localhost')
-# smtp only once a credential exists — an unconfigured host prints instead of
+# Resend's API key, read by config.email_backend.ResendEmailBackend.
+RESEND_API_KEY = _RESEND_API_KEY
+# Sender. Resend requires a verified domain in the From; onboarding@resend.dev
+# works without one but only delivers to the Resend account's own address.
+# Gmail instead refuses a From that is not the authenticated account (or a
+# verified alias), so there the authenticated address is the sender.
+DEFAULT_FROM_EMAIL = os.getenv(
+    'DEFAULT_FROM_EMAIL',
+    'onboarding@resend.dev'
+    if _RESEND_API_KEY
+    else (_EMAIL_HOST_USER or 'ftth-permits@localhost'),
+)
+# HTTPS first: a key means a host that cannot open an SMTP port still emails.
+# Smtp only once a credential exists — an unconfigured host prints instead of
 # failing on a rejected connection.
 EMAIL_BACKEND = os.getenv(
     'EMAIL_BACKEND',
-    'django.core.mail.backends.smtp.EmailBackend'
-    if _EMAIL_HOST_USER
-    else 'django.core.mail.backends.console.EmailBackend',
+    'config.email_backend.ResendEmailBackend'
+    if _RESEND_API_KEY
+    else (
+        'django.core.mail.backends.smtp.EmailBackend'
+        if _EMAIL_HOST_USER
+        else 'django.core.mail.backends.console.EmailBackend'
+    ),
 )
 
 # Who gets the permit review notifications (comma-separated for more than one

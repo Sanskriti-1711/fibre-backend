@@ -585,6 +585,21 @@ class ReviewPathTests(PermitNotificationTestCase):
         self.assertEqual(target, PermitSubmission.STATUS_APPROVED)
         self.assertEqual(path, [])
 
+    def test_a_stale_instance_cannot_replay_the_decision(self):
+        """Two clicks that both read SUBMITTED must approve (and email) once."""
+        submission = self.submit()[0]
+        stale = PermitSubmission.objects.get(pk=submission.pk)
+
+        apply_review_action(submission, notifications.ACTION_APPROVE)
+        target, path = apply_review_action(stale, notifications.ACTION_APPROVE)
+
+        self.assertEqual(target, PermitSubmission.STATUS_APPROVED)
+        self.assertEqual(path, [])
+        self.assertEqual(
+            PermitEvent.objects.filter(permit__submission=submission, event='APPROVED').count(),
+            3,
+        )
+
 
 # ======================================================================
 # Renewal reminders
@@ -830,6 +845,19 @@ class MailboxDiagnosticTests(PermitNotificationTestCase):
 
         self.assertEqual(code, 3)
         self.assertIn('not delivered', output)
+
+    def test_a_gmail_from_is_flagged_for_the_https_transport(self):
+        # Resend refuses a From on a domain it has not verified, so the Gmail
+        # address the SMTP setup required cannot carry the deployed mail.
+        with override_settings(
+            EMAIL_BACKEND='config.email_backend.ResendEmailBackend',
+            RESEND_API_KEY='re_test_key',
+            DEFAULT_FROM_EMAIL=REVIEWER,
+        ):
+            code, output = self.run_command()
+
+        self.assertEqual(code, 3)
+        self.assertIn('Resend only sends from a domain verified', output)
 
     def test_a_missing_login_is_a_problem(self):
         with override_settings(EMAIL_HOST_USER=''):

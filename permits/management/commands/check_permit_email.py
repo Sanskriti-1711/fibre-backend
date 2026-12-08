@@ -38,6 +38,9 @@ from django.core.management.base import BaseCommand
 
 from permits import notifications
 
+# Backends that send over HTTPS instead of SMTP.
+HTTPS_BACKENDS = frozenset({'config.email_backend.ResendEmailBackend'})
+
 # What the settings must resolve to for a mail to have a chance.
 PROBLEM = 'problem'
 WARNING = 'warning'
@@ -94,6 +97,8 @@ class Command(BaseCommand):
         password = settings.EMAIL_HOST_PASSWORD or ''
         sender = (settings.DEFAULT_FROM_EMAIL or '').strip()
         host = settings.EMAIL_HOST or ''
+        api_key = (getattr(settings, 'RESEND_API_KEY', '') or '').strip()
+        https = backend in HTTPS_BACKENDS
         findings: list[dict] = []
 
         if not recipients:
@@ -109,10 +114,21 @@ class Command(BaseCommand):
                 {
                     'level': PROBLEM,
                     'detail': f'EMAIL_BACKEND is {backend} — messages are written to this log, not '
-                    'delivered. Set EMAIL_HOST_USER + EMAIL_HOST_PASSWORD and leave '
-                    'EMAIL_BACKEND unset (it switches to SMTP once a user is configured).',
+                    'delivered. Set RESEND_API_KEY for the HTTPS email API (the only route '
+                    "Render's free plan allows), or EMAIL_HOST_USER + EMAIL_HOST_PASSWORD for "
+                    'SMTP; leave EMAIL_BACKEND unset and it switches transport once either is '
+                    'configured.',
                 }
             )
+        elif https:
+            if not api_key:
+                findings.append(
+                    {
+                        'level': PROBLEM,
+                        'detail': 'EMAIL_BACKEND is the HTTPS email API but RESEND_API_KEY is '
+                        'empty — every send will fail with "RESEND_API_KEY is not configured".',
+                    }
+                )
         elif not user:
             findings.append(
                 {
@@ -130,7 +146,20 @@ class Command(BaseCommand):
                 }
             )
 
-        if host.endswith('gmail.com'):
+        if https and sender.lower().endswith('@gmail.com'):
+            findings.append(
+                {
+                    # Resend only sends from a domain verified in that account, so
+                    # a Gmail From (required by the old SMTP setup) fails outright.
+                    'level': PROBLEM,
+                    'detail': f'DEFAULT_FROM_EMAIL ({sender}) is a Gmail address; Resend only sends '
+                    'from a domain verified in the Resend account. Use '
+                    'onboarding@resend.dev (it delivers only to the Resend account\'s own '
+                    'address), or verify a domain in Resend and use an address on it.',
+                }
+            )
+
+        if not https and host.endswith('gmail.com'):
             if password and not _looks_like_app_password(password):
                 findings.append(
                     {
@@ -175,6 +204,8 @@ class Command(BaseCommand):
             'recipients': recipients,
             'notifications_enabled': bool(recipients),
             'backend': backend,
+            'transport': 'https' if https else 'smtp',
+            'api_key_set': bool(api_key),
             'host': host,
             'port': settings.EMAIL_PORT,
             'use_tls': settings.EMAIL_USE_TLS,
@@ -195,14 +226,21 @@ class Command(BaseCommand):
         out('Permit review email — configuration as this process resolved it')
         out(f"  Recipients  : {', '.join(report['recipients']) or '(none)'}")
         out(f"  Backend     : {report['backend']}")
-        out(
-            f"  SMTP server : {report['host']}:{report['port']} "
-            f"(TLS {report['use_tls']}, timeout {report['timeout']}s)"
-        )
-        out(
-            f"  Login       : {report['username'] or '(none)'} · "
-            f"password {'set' if report['password_set'] else 'EMPTY'}"
-        )
+        if report['transport'] == 'https':
+            out(
+                f"  Transport   : HTTPS email API on port 443 "
+                f"(timeout {report['timeout']}s)"
+            )
+            out(f"  API key     : {'set' if report['api_key_set'] else 'EMPTY'}")
+        else:
+            out(
+                f"  SMTP server : {report['host']}:{report['port']} "
+                f"(TLS {report['use_tls']}, timeout {report['timeout']}s)"
+            )
+            out(
+                f"  Login       : {report['username'] or '(none)'} · "
+                f"password {'set' if report['password_set'] else 'EMPTY'}"
+            )
         out(f"  From        : {report['from_email']}")
         out(f"  Tracker     : {report['tracker_url'] or '(none)'}")
         out(f"  Public base : {report['public_base_url'] or '(none — no one-click buttons)'}")

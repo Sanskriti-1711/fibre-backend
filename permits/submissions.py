@@ -30,7 +30,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, time
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 
@@ -413,6 +413,29 @@ def status_path(from_status: str, to_status: str, max_hops: int = 3) -> list[str
     return []
 
 
+def _locked_submission(submission: PermitSubmission) -> PermitSubmission:
+    """Re-read the submission under a row lock before acting on it.
+
+    The instance a caller holds was fetched before its transaction opened, so
+    two clicks on the same email link both read ``submitted``, both walked
+    ``submitted → under_review → approved``, and both wrote a full set of
+    ``PermitEvent`` rows and a duplicate email. Re-reading with
+    ``select_for_update`` serialises them: the second waits for the first to
+    commit and then sees ``approved``.
+
+    SQLite (the test database) has no row locks; the check keeps the action
+    working there instead of raising ``NotSupportedError``.
+    """
+    queryset = PermitSubmission.objects.filter(pk=submission.pk)
+    if connection.features.has_select_for_update:
+        queryset = queryset.select_for_update()
+    locked = queryset.first()
+    if locked is None:
+        msg = 'That submission no longer exists.'
+        raise ValueError(msg)
+    return locked
+
+
 def apply_review_action(
     submission: PermitSubmission,
     action: str,
@@ -426,25 +449,30 @@ def apply_review_action(
     indistinguishable from a clicked one in the state machine and the audit
     trail apart from the honest ``sync_source='email'``.
 
+    A second, concurrent application of the same decision is a no-op with an
+    empty step list: the status is re-read under a row lock, so the decision is
+    applied once however many links are clicked at the same moment.
+
     Raises ValueError when the submission cannot reach the requested status.
     """
     if action not in notifications.ACTION_STATUSES:
         msg = f'Unknown review action: {action}'
         raise ValueError(msg)
     target = notifications.ACTION_STATUSES[action]
-    if submission.status == target:
-        return target, []
-    path = status_path(submission.status, target)
-    if not path:
-        msg = (
-            f'This application is {submission.status} — it cannot be moved to {target}. '
-            f'Open it in the tracker.'
-        )
-        raise ValueError(msg)
     with transaction.atomic():
+        locked = _locked_submission(submission)
+        if locked.status == target:
+            return target, []
+        path = status_path(locked.status, target)
+        if not path:
+            msg = (
+                f'This application is {locked.status} — it cannot be moved to {target}. '
+                f'Open it in the tracker.'
+            )
+            raise ValueError(msg)
         for step in path:
             transition_submission(
-                submission,
+                locked,
                 step,
                 user=None,
                 actor_email=actor_email,
