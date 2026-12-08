@@ -17,7 +17,9 @@ password where an app password is needed, and a ``From:`` that is not the
 authenticated account.
 
 ``--send`` mails a test message to the reviewer and reports the transport's own
-answer, so the mailbox is proven rather than assumed.
+answer, so the mailbox is proven rather than assumed. A send that dies with
+``[Errno 101] Network is unreachable`` says so in those words — on Render's free
+plan that is the host refusing an SMTP port, not a wrong password.
 
 Exit codes: 0 the configuration resolves (and, with ``--send``, delivered);
 2 ``--send`` was attempted and the transport refused it; 3 the configuration is
@@ -40,6 +42,15 @@ from permits import notifications
 
 # Backends that send over HTTPS instead of SMTP.
 HTTPS_BACKENDS = frozenset({'config.email_backend.ResendEmailBackend'})
+
+# What a blocked SMTP port looks like from Django. Render's free plan refuses
+# outbound 25/465/587 and the kernel reports it exactly this way, which reads
+# like a bad credential unless it is named.
+SMTP_BLOCK_HINT = (
+    ' - [Errno 101] Network is unreachable is this host refusing an outbound SMTP '
+    "connection, not a rejected credential: Render's free plan blocks ports 25/465/587. "
+    'Set RESEND_API_KEY to send over the HTTPS API (port 443) instead.'
+)
 
 # What the settings must resolve to for a mail to have a chance.
 PROBLEM = 'problem'
@@ -300,9 +311,12 @@ class Command(BaseCommand):
         try:
             message.send(fail_silently=False)
         except Exception as exc:
+            detail = f'{type(exc).__name__}: {exc}'
+            if 'errno 101' in detail.lower():
+                detail += SMTP_BLOCK_HINT
             return {
                 'status': 'failed',
-                'detail': f'{type(exc).__name__}: {exc}'[:2000],
+                'detail': detail[:2000],
                 'recipients': recipients,
             }
         return {'status': 'sent', 'detail': '', 'recipients': recipients}

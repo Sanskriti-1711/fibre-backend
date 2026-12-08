@@ -585,6 +585,31 @@ class ReviewPathTests(PermitNotificationTestCase):
         self.assertEqual(target, PermitSubmission.STATUS_APPROVED)
         self.assertEqual(path, [])
 
+    def test_the_tracker_endpoint_locks_the_row_before_moving_it(self):
+        """The authenticated transition endpoint re-reads under the lock too."""
+        from permits import views
+
+        submission = self.submit()[0]
+        url = f'/api/ftth/permits/submissions/{submission.pk}/transition/'
+        body = {'status': PermitSubmission.STATUS_UNDER_REVIEW}
+
+        with mock.patch.object(
+            views, 'locked_submission', wraps=views.locked_submission
+        ) as locked:
+            with self.captureOnCommitCallbacks(execute=True):
+                first = self.client.post(url, body, format='json')
+                second = self.client.post(url, body, format='json')
+
+        self.assertEqual(locked.call_count, 2)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 400)  # already there, not applied twice
+        self.assertEqual(
+            PermitEvent.objects.filter(
+                permit__submission=submission, event='UNDER_REVIEW'
+            ).count(),
+            3,
+        )
+
     def test_a_stale_instance_cannot_replay_the_decision(self):
         """Two clicks that both read SUBMITTED must approve (and email) once."""
         submission = self.submit()[0]
@@ -893,6 +918,21 @@ class MailboxDiagnosticTests(PermitNotificationTestCase):
         self.assertEqual(code, 2)
         self.assertIn('Test message FAILED', output)
         self.assertIn('535 refused', output)
+
+    def test_an_unreachable_network_names_the_blocked_port(self):
+        # The deployed failure: Render's free plan refuses SMTP, and the kernel
+        # says Errno 101, which reads like a bad credential unless named.
+        with mock.patch.object(
+            notifications.EmailMultiAlternatives,
+            'send',
+            side_effect=OSError(101, 'Network is unreachable'),
+        ):
+            code, output = self.run_command('--send')
+
+        self.assertEqual(code, 2)
+        self.assertIn('Network is unreachable', output)
+        self.assertIn("Render's free plan blocks ports 25/465/587", output)
+        self.assertIn('RESEND_API_KEY', output)
 
     def test_to_overrides_the_recipient_for_the_test(self):
         self.run_clean('--send', '--to', 'someone@else.test')

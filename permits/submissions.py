@@ -413,15 +413,19 @@ def status_path(from_status: str, to_status: str, max_hops: int = 3) -> list[str
     return []
 
 
-def _locked_submission(submission: PermitSubmission) -> PermitSubmission:
+def locked_submission(submission: PermitSubmission) -> PermitSubmission:
     """Re-read the submission under a row lock before acting on it.
 
     The instance a caller holds was fetched before its transaction opened, so
     two clicks on the same email link both read ``submitted``, both walked
     ``submitted → under_review → approved``, and both wrote a full set of
-    ``PermitEvent`` rows and a duplicate email. Re-reading with
-    ``select_for_update`` serialises them: the second waits for the first to
-    commit and then sees ``approved``.
+    ``PermitEvent`` rows and a duplicate email. The tracker's transition
+    endpoint has the same shape: two open tabs both POST the status they last
+    read. Re-reading with ``select_for_update`` serialises them: the second
+    waits for the first to commit and then sees the new status.
+
+    Callers must be inside ``transaction.atomic()``; the lock is released when
+    that transaction ends.
 
     SQLite (the test database) has no row locks; the check keeps the action
     working there instead of raising ``NotSupportedError``.
@@ -460,7 +464,7 @@ def apply_review_action(
         raise ValueError(msg)
     target = notifications.ACTION_STATUSES[action]
     with transaction.atomic():
-        locked = _locked_submission(submission)
+        locked = locked_submission(submission)
         if locked.status == target:
             return target, []
         path = status_path(locked.status, target)

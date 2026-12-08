@@ -16,7 +16,7 @@ reviewer (``permits.notifications``); both POST responses carry a
 told, or that nothing was configured to tell.
 """
 
-from django.db import models as dj_models
+from django.db import models as dj_models, transaction
 from django.http import FileResponse, JsonResponse
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
@@ -34,7 +34,7 @@ from .models import (
     PermitSubmission,
 )
 from .rules.engine import project_summary, run_analysis
-from .submissions import create_submissions, transition_submission
+from .submissions import create_submissions, locked_submission, transition_submission
 
 
 def _serialize(permit: PermitMatrix) -> dict:
@@ -293,6 +293,10 @@ class PermitSubmissionTransitionView(APIView):
 
     ``sync_source`` lets a future portal/API poller reuse this endpoint for
     automated status sync while keeping the audit trail honest.
+
+    The row is re-read under a lock before the transition, so two tabs holding
+    the same submission cannot both apply the same decision and duplicate the
+    audit trail and the email.
     """
 
     permission_classes = [IsAuthenticated]
@@ -306,16 +310,18 @@ class PermitSubmissionTransitionView(APIView):
         if not to_status:
             return JsonResponse({'detail': 'status is required.'}, status=400)
         try:
-            transition_submission(
-                sub,
-                to_status,
-                user=request.user,
-                reference=data.get('reference'),
-                notes=data.get('notes'),
-                conditions=data.get('conditions'),
-                expiry_date=data.get('expiry_date'),
-                sync_source=(data.get('sync_source') or 'manual'),
-            )
+            with transaction.atomic():
+                sub = locked_submission(sub)
+                transition_submission(
+                    sub,
+                    to_status,
+                    user=request.user,
+                    reference=data.get('reference'),
+                    notes=data.get('notes'),
+                    conditions=data.get('conditions'),
+                    expiry_date=data.get('expiry_date'),
+                    sync_source=(data.get('sync_source') or 'manual'),
+                )
         except ValueError as exc:
             return JsonResponse({'detail': str(exc)}, status=400)
         sub.refresh_from_db()
